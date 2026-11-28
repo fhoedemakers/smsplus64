@@ -1,6 +1,15 @@
 # CHANGELOG
 
-Fixes for the Game Gear betas of The Lion King and Batman & Robin.
+EverDrive-64 PRO firmware v26.1014 support.
+
+## v0.14
+
+- On the EverDrive-64 PRO with firmware v26.1014, games picked in the Everdrive menu start
+  again and the game browser finds the SD card. If the card still cannot be read, the browser
+  now shows what the cartridge reported; please include a photo of it in a bug report.
+  Thanks to joshygoku for reporting it. [#23](https://github.com/fhoedemakers/smsplus64/issues/23)
+- The links to libdragon on the splash screen and in the README now point to its new home,
+  https://github.com/n64brew/libdragon.
 
 ## v0.13
 

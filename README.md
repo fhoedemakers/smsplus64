@@ -3,7 +3,7 @@
 A Sega Master System, Game Gear and SG-1000 Emulator running on the Nintendo 64. Use it on real hardware with a flashcart. See [Compatibility](#compatibility) for the hardware it has been tested on.
 
 
-Built with [Libdragon](https://github.com/DragonMinded/libdragon)
+Built with [Libdragon](https://github.com/n64brew/libdragon)
 
 ## Compatibility
 
@@ -239,7 +239,7 @@ Reports of other games that do not run are welcome.
 
 ## Building from source
 
-1. Install the Libdragon SDK. For more info and instructions, see https://github.com/DragonMinded/libdragon
+1. Install the Libdragon SDK. For more info and instructions, see https://github.com/n64brew/libdragon
 2. Make sure the environment var N64_INST points to the installed SDK
 3. Get the sources and build
 
@@ -286,7 +286,7 @@ This emulator is other people's work brought together on a Nintendo 64.
 
 **Nintendo 64 side**
 
-- [Libdragon](https://github.com/DragonMinded/libdragon) by **DragonMinded** and its contributors — the open source SDK everything here is built with: display and RDP, audio, controllers, and the filesystem code. The dragon in the game browser is its logo.
+- [Libdragon](https://github.com/n64brew/libdragon) by **DragonMinded** and its contributors — the open source SDK everything here is built with: display and RDP, audio, controllers, and the filesystem code. The dragon in the game browser is its logo.
 - [libcart](https://github.com/devwizard64/libcart) by **devwizard** ([@devwizard64](https://github.com/devwizard64)), as bundled with Libdragon — flashcart detection and SD card access on the EverDrive-64 and the SummerCart64.
 
 - [ed64-pro-pub](https://github.com/krikzz/ed64-pro-pub) by **krikzz** — the EverDrive-64 PRO developer sources, MIT licensed. `ed64pro_drv.c` is a trimmed port of the cartridge command protocol from those sources.

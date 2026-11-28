@@ -511,6 +511,9 @@ static bool settingsRequested = false;
 // Why the browser is looking where it is. Shown when it has nothing to list, so
 // a failed SD card is distinguishable from an empty folder.
 char sdStatus[48] = "";
+// Whether sd:/ is attached. The browser shows the EverDrive-64 PRO probe record
+// when it is not, which is the only diagnostic a console with just a TV has.
+bool sdCardMounted = false;
 
 static DWORD prevButtons[2]{};
 static DWORD prevButtonssystem[2]{};
@@ -1567,6 +1570,7 @@ static void mountFilesystemsAndLoadSettings(bool *dfsStarted, char *mountPoint)
             sdMounted = init_sdfs("sd:/", part);
         }
     }
+    sdCardMounted = sdMounted;
     if (!sdMounted)
     {
 #if NO_DFS == 0
@@ -1711,9 +1715,17 @@ int main()
 
     debug_init(DEBUG_FEATURE_LOG_ISVIEWER | (isPro ? 0 : DEBUG_FEATURE_LOG_USB));
     debugf("Starting SMSPlus64, a Sega Master System emulator for the Nintendo 64 - https://github.com/fhoedemakers/smsplus64\n");
-    debugf("Built on %s %s using libdragon - https://github.com/DragonMinded/libdragon\n", __DATE__, __TIME__);
+    debugf("Built on %s %s using libdragon - https://github.com/n64brew/libdragon\n", __DATE__, __TIME__);
     debugf("EverDrive-64 PRO: %s (device id %08lx)\n", isPro ? "yes" : "no",
            (unsigned long)ed64pro_edid());
+    if (ed64pro_probe_relevant())
+    {
+        char line[48];
+        for (int i = 0; ed64pro_probe_line(i, line, sizeof(line)); i++)
+        {
+            debugf("  %s\n", line);
+        }
+    }
 
     if (!isPro)
     {

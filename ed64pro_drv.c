@@ -31,6 +31,11 @@
  *    the transfer and returns, leaving the caller free to read back memory
  *    that has not been written yet.
  *
+ *  - Brought up to krikzz's October 2026 sources (firmware v26.1012/1014):
+ *    SYSSTAT is read as two agreeing reads with the strobe masked, as the new
+ *    ed_sysstat() does, and ed_dev_stop() is ported as edp_dev_stop(). The
+ *    commands used here did not change on the wire.
+ *
  * Byte order is deliberately left alone. Multi-byte arguments go onto the
  * wire in memory order, which is big-endian on the VR4300, and the MCU
  * expects them that way.
@@ -72,6 +77,7 @@
 #define EDP_FCI_SCMD_MEM_SET    0x10u
 
 #define EDP_CMD_DEV             0x85u
+#define EDP_DEV_SCMD_STOP       0x10u
 #define EDP_DEV_SCMD_SET_PATH   0x21u
 #define EDP_DEV_SCMD_GET_PATH   0x22u
 
@@ -82,6 +88,16 @@
  * card-to-cartridge transfer of a quarter megabyte is the long one. */
 #define EDP_TIMEOUT_CMD_MS      5000u
 #define EDP_TIMEOUT_BULK_MS     15000u
+
+/* Start-up. Only a cartridge that has already been identified as a PRO gets
+ * this far, so these can afford to be generous. */
+#define EDP_TIMEOUT_IDLE_MS     1000u   /* MCU still busy when we start    */
+#define EDP_TIMEOUT_HELLO_MS    2000u   /* first status reply              */
+#define EDP_TIMEOUT_STOP_MS     3000u   /* stop: wait for MBX_READY        */
+#define EDP_TIMEOUT_REG_MS      100u    /* two equal SYSSTAT reads         */
+
+/* A flush never chases more than this, whatever FIFOSTAT claims. */
+#define EDP_FLUSH_MAX           (4u * EDP_FIFO_SIZE)
 
 typedef struct
 {
@@ -269,16 +285,62 @@ static int edp_fifo_skip(uint32_t len, uint32_t ms)
     return EDP_OK;
 }
 
-static int edp_wait_mcu(uint32_t ms)
+/* Drop whatever is waiting in the fifo without waiting for anything more. A
+ * broken link could report any length, so the total is capped, and running
+ * dry before the reported count is not an error: this is housekeeping. */
+static void edp_fifo_flush(void)
+{
+    uint8_t scratch[256];
+    uint32_t total = 0;
+
+    while (total < EDP_FLUSH_MAX)
+    {
+        uint32_t avb = edp_fifo_avb();
+        if (avb == 0) break;
+
+        uint32_t block = edp_min(edp_min(avb, EDP_FIFO_SIZE), sizeof(scratch));
+        edp_stream_rd(scratch, block);
+        total += block;
+    }
+}
+
+/* A settled SYSSTAT value: two reads that agree once the strobe, which inverts
+ * on every read, is masked off. This follows krikzz's October ed_sysstat(),
+ * which stopped demanding a toggling strobe and the constant field here; the
+ * probe in ed64pro.c is the only place that still looks at either. Bounded,
+ * unlike upstream. */
+static bool edp_sysstat(uint32_t *out, uint32_t ms)
 {
     uint32_t budget = TICKS_FROM_MS(ms);
     uint32_t mark = TICKS_READ();
 
-    while (edp_reg_rd(EDP_REG_SYSSTAT) & EDP_SYSSTAT_BUSY)
+    do
     {
+        uint32_t v1 = edp_reg_rd(EDP_REG_SYSSTAT);
+        uint32_t v2 = edp_reg_rd(EDP_REG_SYSSTAT);
+
+        if ((((v1 ^ v2) & 0xFFu) & ~EDP_SYSSTAT_STROBE) == 0)
+        {
+            *out = v2;
+            return true;
+        }
+    } while (TICKS_SINCE(mark) <= (int32_t)budget);
+
+    return false;
+}
+
+static int edp_wait_mcu(uint32_t ms)
+{
+    uint32_t budget = TICKS_FROM_MS(ms);
+    uint32_t mark = TICKS_READ();
+    uint32_t stat;
+
+    while (true)
+    {
+        if (!edp_sysstat(&stat, ms)) return edp_timeout();
+        if ((stat & EDP_SYSSTAT_BUSY) == 0) return EDP_OK;
         if (TICKS_SINCE(mark) > (int32_t)budget) return edp_timeout();
     }
-    return EDP_OK;
 }
 
 /* ------------------------------------------------------------- framing */
@@ -392,33 +454,62 @@ static int edp_wr_acked(const void *src, uint32_t len)
 
 /* --------------------------------------------------------------- link up */
 
-int edp_handshake(void)
+int edp_handshake(uint8_t resp_out[4])
 {
-    uint8_t resp[4];
+    uint8_t resp[4] = { 0, 0, 0, 0 };
+    uint32_t stat;
 
     edp_fault = false;
+    if (resp_out) memset(resp_out, 0, 4);
 
-    /* The Everdrive menu may have left bytes behind. Drain what is there,
-     * but never chase a length a broken link could invent. */
-    uint32_t stale = edp_fifo_avb();
-    if (stale > EDP_FIFO_SIZE) stale = EDP_FIFO_SIZE;
-    if (stale)
+    /* The Everdrive menu may have left bytes behind. Dropping them is
+     * housekeeping, so coming up short is not a reason to give up. */
+    edp_fifo_flush();
+
+    /* Give an MCU that is still finishing the launch a moment. If it stays
+     * busy, or the register never settles, ask anyway: the reply decides. */
+    uint32_t budget = TICKS_FROM_MS(EDP_TIMEOUT_IDLE_MS);
+    uint32_t mark = TICKS_READ();
+    while (edp_sysstat(&stat, EDP_TIMEOUT_REG_MS) && (stat & EDP_SYSSTAT_BUSY))
     {
-        int res = edp_fifo_skip(stale, 200);
-        if (res != EDP_OK) return res;
+        if (TICKS_SINCE(mark) > (int32_t)budget) break;
     }
 
-    /* Deliberately impatient. This is also the last gate of the probe that
-     * decides whether this cartridge is a PRO at all, so on anything else it
-     * has to give up quickly rather than stall the console on the way to the
-     * game browser. A real controller answers in a millisecond or two. */
+    /* Only a cartridge the register checks in ed64pro.c have already taken
+     * for a PRO gets here, so there is no other cartridge to keep waiting. */
     edp_cmd_tx(EDP_CMD_STATUS);
 
-    int res = edp_fifo_rd_to(resp, sizeof(resp), 500);
+    int res = edp_fifo_rd_to(resp, sizeof(resp), EDP_TIMEOUT_HELLO_MS);
+    if (resp_out) memcpy(resp_out, resp, sizeof(resp));
     if (res != EDP_OK) return res;
     if (resp[0] != EDP_STATUS_KEY) return EDP_ERR_UNXP_STAT;
 
-    return resp[3];
+    /* resp[3] is the result of the last command the MCU ran, which on the way
+     * in is the Everdrive menu's, not ours. It is reported, not judged. */
+    return EDP_OK;
+}
+
+int edp_dev_stop(void)
+{
+    edp_fault = false;
+
+    /* Clear the mailbox first, so the READY that follows is this stop's. */
+    edp_reg_wr(EDP_REG_MBX, EDP_MBX_NOP);
+    edp_scmd_tx(EDP_CMD_DEV, EDP_DEV_SCMD_STOP);
+
+    uint32_t budget = TICKS_FROM_MS(EDP_TIMEOUT_STOP_MS);
+    uint32_t mark = TICKS_READ();
+    while (true)
+    {
+        /* Two equal reads, as upstream's ed_mbx_rd() takes them. */
+        uint32_t v1 = edp_reg_rd(EDP_REG_MBX);
+        uint32_t v2 = edp_reg_rd(EDP_REG_MBX);
+        if (v1 == v2 && v1 == EDP_MBX_READY) break;
+        if (TICKS_SINCE(mark) > (int32_t)budget) return edp_timeout();
+    }
+
+    edp_fifo_flush();
+    return edp_check_status();
 }
 
 /* ------------------------------------------------------------ filesystem */

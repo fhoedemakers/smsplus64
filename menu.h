@@ -31,5 +31,6 @@ RomLoadResult loadRomFile(const char *fullPath, const char *displayName, RomInfo
 char getcharslicefrom8x8font(char c, int rowInChar);
 int ProcessAfterFrameIsRendered(surface_t *display, bool fromMenu);
 extern char sdStatus[48];
+extern bool sdCardMounted;
 
 #endif

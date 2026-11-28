@@ -8,6 +8,7 @@
 #include "menu.h"
 #include "settings.h"
 #include "shared.h"
+#include "ed64pro.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -296,6 +297,16 @@ void displayRoms(Frens::RomLister romlister, int startIndex)
         putText(1, STARTROW + 5, "the SD card. This build has no", fgcolor, bgcolor);
         putText(1, STARTROW + 6, "built-in roms of its own.", fgcolor, bgcolor);
 #endif
+        // An EverDrive-64 whose card did not mount: show what the PRO probe
+        // saw, so a photo of this screen says which check failed and why.
+        if (!sdCardMounted && ed64pro_probe_relevant())
+        {
+            char line[SCREEN_COLS - 1];
+            for (int i = 0; ed64pro_probe_line(i, line, sizeof(line)); i++)
+            {
+                putText(1, STARTROW + 8 + i, line, fgcolor, bgcolor);
+            }
+        }
     }
     for (auto index = startIndex; index < romlister.Count(); index++)
     {
@@ -377,7 +388,7 @@ void showSplashScreen()
     putText(SCREEN_COLS / 2 - strlen(s) / 2, 12, s, fgcolor, bgcolor);
     s = "https://github.com/";
     putText(SCREEN_COLS / 2 - strlen(s) / 2, 13, s, CLIGHTBLUE, bgcolor);
-    s = "DragonMinded/libdragon";
+    s = "n64brew/libdragon";
     putText(SCREEN_COLS / 2 - strlen(s) / 2, 14, s, CLIGHTBLUE, bgcolor);
 
     s = "https://github.com/";
