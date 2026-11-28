@@ -32,9 +32,19 @@ bool     ed64pro_detect(void);
 /* What detect() decided. False everywhere except on a PRO. */
 bool     ed64pro_present(void);
 
-/* The raw device id, for the log. The published documentation only gives the
- * top half (0xED64), so this is worth recording. */
+/* The raw device id, for the log. 0xED640027 on a PRO since firmware
+ * v26.1012; earlier firmware is only known to answer 0xED64 in the top half. */
 uint32_t ed64pro_edid(void);
+
+/* True when the cartridge answered 0xED64 in the top half of the device id,
+ * i.e. it is some EverDrive-64 and the probe record below is worth showing. */
+bool     ed64pro_probe_relevant(void);
+
+/* The probe record as short lines of text (at most about 30 characters), for
+ * the log and for the game browser when the card did not mount: which check
+ * rejected the cartridge and the register values and replies it saw. Line n
+ * goes into out; returns false once n is past the last line. */
+bool     ed64pro_probe_line(int line, char *out, size_t cap);
 
 /* Mount the card under a libdragon prefix, e.g. "sd:/". */
 bool     ed64pro_attach_fs(const char *prefix);
@@ -49,7 +59,8 @@ bool     ed64pro_fastpath(void);
 bool     ed64pro_dir_exists(const char *path);
 
 /* The file the Everdrive menu launched this app with, relative to the card
- * root. Returns false, and an empty string, when there is none. */
+ * root, as detect() read it. Returns false, and an empty string, when there
+ * is none. */
 bool     ed64pro_app_file(char *out, size_t cap);
 
 /* Forget that file, so a return to the game browser does not start it again.

@@ -67,15 +67,68 @@ Three gates, in order, no writes until the first two pass, and every wait bounde
 unfamiliar cartridge fails the probe rather than locking the console:
 
 1. `sys_bbplayer()` first — reading PI addresses outside the rom bus-errors on an iQue.
-2. `EDID >> 16 == 0xED64`, then `SYSSTAT`: it carries a constant nibble (`(v & 0xF0) == 0xA0`)
-   and a strobe bit that inverts on every read. Requiring both, over up to 64 reads, is what
-   separates a PRO from a Series X, which has nothing mapped at that address.
-3. A `CMD_STATUS` handshake that must answer `0x5A`, with a deliberately short 500 ms
-   deadline because this also decides whether the cartridge is a PRO at all.
+2. `EDID >> 16 == 0xED64`, and then either the whole word is `0xED640027`, or `SYSSTAT` shows
+   its signature: a constant nibble (`(v & 0xF0) == 0xA0`) and a strobe bit that inverts on
+   every read, both over up to 64 reads. Since firmware v26.1012 the whole `EDID` word is a
+   documented constant that no X-series answers (the X7 answers `0xED640013`). Before that,
+   the `SYSSTAT` signature was the only thing separating a PRO from a Series X, which has
+   nothing mapped at that address. It is still read on every PRO, for the probe record.
+3. A `CMD_STATUS` handshake that must answer with the `0x5A` key. Before sending it, the probe
+   flushes whatever the menu left in the fifo, without waiting, and gives a busy MCU up to
+   1 s; then it allows 2 s for the reply. That is safe because gate 2 has already identified
+   the cart. The status byte in the reply is the result of the menu's last command, so it is
+   recorded but does not decide anything. If there is no reply, the probe stops the
+   cartridge's background handlers (`edp_dev_stop()`, see below) and asks once more.
 
 This runs *before* `debug_init()` as well as before `cart_init()`: `DEBUG_FEATURE_LOG_USB`
 makes libdragon run a cartridge probe of its own that writes unlock keys chosen for other
 carts. On a PRO, `cart_init()` is skipped entirely and `cart_type` stays `CART_NULL`.
+
+### Firmware v26.1012 and later
+
+Firmware v26.1012 added the in-game menu and save states. v26.1014 changed how the menu uses
+them, and on it the probe above, as first written, rejected the cartridge in every start mode
+(STD, IGM, AUTO): the browser said `SD not mounted. Cart: Series X EverDrive-64`
+([#23](https://github.com/fhoedemakers/smsplus64/issues/23)). libcart only reports a Series X
+when `EDID >> 16 == 0xED64`, so gate 1 had passed and gate 2 or gate 3 was failing.
+
+krikzz's sources changed in only two commits between the version first ported (August) and
+v26.1014 (`68a28d85`, `43014e29`), and none of the commands used here changed on the wire.
+What did change is the way `SYSSTAT` is read: `ed_sysstat()` no longer requires the strobe to
+toggle or the constant field to be present. It takes two reads that agree once the strobe is
+masked off, and `ed_wait_mcu()` now goes through it. The probe was therefore changed as
+described above: the exact `EDID` is enough, the handshake is more patient, and the
+`ed_dev_stop()` step from the start-up sequence in krikzz's
+[developer manual](https://github.com/krikzz/ed64-pro-pub/blob/main/MANUAL.md) (§4,
+`ed_init_hw()`) is a fallback.
+
+`edp_dev_stop()` clears the mailbox, sends `DEV_SCMD_STOP`, waits for the MCU to write
+`MBX_READY` (`0x52445921`), flushes the fifo and checks the status. It is a fallback, not the
+first step, because v26.0812 never needed it and the manual says a stop also "restores the
+default cartridge configuration". If that remapped the rom window, the staging self-test
+below would see it and fall back to the fifo. It is used again, once, if the card root cannot
+be listed at mount time and the probe did not already stop the cartridge.
+
+The file the menu launched the emulator with (`DEV_PATH_APPF`) is now read as soon as the probe
+passes, before anything here could make the cartridge forget it.
+
+**The probe record.** Which gate rejected the cartridge, `EDID`, the first and last `SYSSTAT`,
+the strobe toggles, `FIFOSTAT` and `MBX` before the first write, each handshake and stop
+result with the reply bytes, and the mount and `APPF` results. It goes to the log, and when
+the card did not mount on a cartridge with `0xED64` in its `EDID`, it is shown in the empty
+game browser:
+
+```text
+PRO check: no reply
+id ED640027 ss A9/A1 t3
+fifo 0 mbx 00000000
+hs 50 00000000 stop 50/--
+mount -- stop -- appf --
+```
+
+Results are the two-digit codes from `ed64pro_drv.h` (`50` = timed out, `40` = reply without
+the `0x5A` key, `00` = ok), with `--` for not tried. A `!` after the toggle count means the
+`SYSSTAT` signature was not seen. A photo of that screen is enough to tell which gate failed.
 
 ### The `sd:/` filesystem
 
@@ -109,8 +162,8 @@ costs 8 cartridge transfers instead of 512 round trips through a fifo that moves
 byte per 32-bit PI word. Files below 32 KB stay on the fifo.
 
 Staging sits at 16 MB into cartridge SDRAM, not at the 2 MB the injected-rom convention uses:
-`build_dfs.sh` packs `filesystem/` into the rom, which currently produces a 2.6 MB z64, so
-staging at 2 MB would overwrite the running code. At mount time it is checked by writing two
+`build_dfs.sh` packs `filesystem/` into the rom, which makes a z64 of several megabytes
+(9.3 MB at the time of writing), so staging at 2 MB would overwrite the running code. At mount time it is checked by writing two
 patterns, reading them back, and confirming the first 64 bytes of the running rom did not
 change — a read-back on its own would pass on an address that aliases back onto us. On
 failure it retries at 4 MB, and failing that everything falls back to the fifo. A transfer
@@ -118,7 +171,7 @@ that errors later does the same rather than failing the load.
 
 ### Starting a game from the Everdrive menu
 
-`startEd64ProRom()` reads `DEV_PATH_APPF`, checks the extension, and loads the file through
+`startEd64ProRom()` takes the `DEV_PATH_APPF` that the probe read, checks the extension, and loads the file through
 the same filesystem and the same `loadRomFile()` the browser uses, so both paths agree about
 the 512-byte copier header. It takes its one chance per power-on whatever comes of it: the
 loop in `main()` returns here every time a game ends, and the cartridge would still be naming
@@ -139,13 +192,18 @@ normally with the same binary and report their own cartridge type in a debug bui
 also confirms the probe rejects an X-series: its `EDID` answers `0xED64` in the top half just
 as the PRO's does, and it is the `SYSSTAT` gate that separates them.
 
+After the v26.1014 changes the PRO was tested on firmware v26.0812, v26.1012 and v26.1014. On
+all three the game browser finds the card and a game picked in the Everdrive menu starts. The
+SummerCart64 and the X7 were re-tested with the same binary and still work.
+
 The EverDrive-64 V3 and the 64drive have not been re-tested; both were already listed as
 untested or partly working in the README.
 
 ## Ported around
 
 Three things in the reference sources were changed deliberately, and should not be copied
-back in from upstream:
+back in from upstream. The port follows krikzz's October 2026 sources otherwise: `SYSSTAT` is
+read the way the new `ed_sysstat()` reads it, with a deadline added.
 
 - **Unbounded waits.** The reference fifo reader loops on "bytes available" forever and the
   wait-for-controller spins on a status bit with no way out. Every wait here has a deadline

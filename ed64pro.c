@@ -41,6 +41,50 @@ static bool     edp_fast       = false;
 static uint32_t edp_edid_value = 0;
 static uint32_t edp_stage_base = EDP_STAGE_FCI;
 
+/* ------------------------------------------------------------ probe record
+ *
+ * What the probe saw, kept for the log and for the empty game browser. The PRO
+ * gives no other way to find out why it was not recognised on a console with
+ * nothing but a television attached, and a new firmware is exactly when that
+ * is needed.
+ */
+#define EDP_NOT_TRIED       (-1)
+
+typedef enum
+{
+    EDP_GATE_IQUE,          /* not probed: iQue                               */
+    EDP_GATE_EDID,          /* EDID top half is not 0xED64                    */
+    EDP_GATE_SYSSTAT,       /* not the exact PRO id, and no status signature  */
+    EDP_GATE_HANDSHAKE,     /* identified, but the MCU did not answer         */
+    EDP_GATE_PASSED
+} EdpGate;
+
+static struct
+{
+    EdpGate  gate;          /* the gate that rejected, or PASSED              */
+    uint32_t sys_first;     /* first and last raw SYSSTAT of the signature    */
+    uint32_t sys_last;
+    int      toggles;
+    bool     signature;     /* SYSSTAT constant field and strobe both seen    */
+    uint32_t fifostat;      /* FIFOSTAT and MBX before our first write        */
+    uint32_t mbx;
+    int      hs;            /* first handshake                                */
+    uint8_t  resp[4];
+    int      stop;          /* stop, when the first handshake failed          */
+    int      hs2;           /* handshake after that stop                      */
+    int      appf;          /* reading the launched file's path               */
+    int      mount;         /* listing the card root at mount                 */
+    int      mount_stop;    /* stop, when the listing failed                  */
+} edp_probe = {
+    .gate = EDP_GATE_IQUE,
+    .hs = EDP_NOT_TRIED, .stop = EDP_NOT_TRIED, .hs2 = EDP_NOT_TRIED,
+    .appf = EDP_NOT_TRIED, .mount = EDP_NOT_TRIED, .mount_stop = EDP_NOT_TRIED,
+};
+
+/* The file the Everdrive menu launched us with, read once while the cartridge
+ * is still exactly as the menu left it: a stop at mount time may not keep it. */
+static char edp_appf[EDP_PATH_MAX];
+
 /* --------------------------------------------------------------- errors */
 
 static int edp_to_errno(int res)
@@ -605,6 +649,27 @@ static filesystem_t edp_fs = {
 
 /* -------------------------------------------------------------- detection */
 
+/* The status register carries a constant field and a strobe bit that inverts
+ * on every read; there is nothing mapped there on an X-series. Reads only. */
+static bool edp_sysstat_signature(void)
+{
+    uint32_t prev = edp_reg_rd(EDP_REG_SYSSTAT);
+
+    edp_probe.sys_first = edp_probe.sys_last = prev;
+    edp_probe.toggles = 0;
+    if ((prev & EDP_SYSSTAT_CMSK) != EDP_SYSSTAT_CVAL) return false;
+
+    for (int i = 0; i < 64 && edp_probe.toggles < 3; i++)
+    {
+        uint32_t now = edp_reg_rd(EDP_REG_SYSSTAT);
+        edp_probe.sys_last = now;
+        if ((now & EDP_SYSSTAT_CMSK) != EDP_SYSSTAT_CVAL) return false;
+        if ((now ^ prev) & EDP_SYSSTAT_STROBE) edp_probe.toggles++;
+        prev = now;
+    }
+    return edp_probe.toggles >= 3;
+}
+
 bool ed64pro_detect(void)
 {
     if (edp_probed) return edp_is_pro;
@@ -612,37 +677,126 @@ bool ed64pro_detect(void)
 
     /* Reading PI addresses outside the rom bus-errors on an iQue, which is
      * why libcart and libdragon both refuse to probe there. */
+    edp_probe.gate = EDP_GATE_IQUE;
     if (sys_bbplayer()) return false;
 
+    edp_probe.gate = EDP_GATE_EDID;
     edp_edid_value = edp_reg_rd(EDP_REG_EDID);
     if ((edp_edid_value >> 16) != 0xED64u) return false;
 
-    /* The device id is not enough on its own: a Series X answers 0xED64 at
+    /* The top half is not enough on its own: a Series X answers 0xED64 at
      * this same address, which is exactly how libcart comes to mistake a PRO
-     * for one. The status register is the discriminator - it carries a
-     * constant nibble and a strobe bit that inverts on every read, and there
-     * is nothing mapped here on an X-series. */
-    uint32_t prev = edp_reg_rd(EDP_REG_SYSSTAT);
-    if ((prev & EDP_SYSSTAT_CMSK) != EDP_SYSSTAT_CVAL) return false;
+     * for one. Since firmware v26.1012 the whole word is a documented
+     * constant that no X-series answers, and that alone decides it. Before
+     * that, only the status register told them apart. Its signature is still
+     * read on a PRO either way, for the probe record: firmware v26.1014 is
+     * where this probe first stopped recognising the cartridge. */
+    edp_probe.gate = EDP_GATE_SYSSTAT;
+    edp_probe.signature = edp_sysstat_signature();
+    if (edp_edid_value != EDP_EDID_PRO && !edp_probe.signature) return false;
 
-    int toggles = 0;
-    for (int i = 0; i < 64 && toggles < 3; i++)
+    /* Only now write anything. Ask the MCU for its status; if it does not
+     * answer, take the start-up step from krikzz's manual that this port
+     * otherwise leaves out - stop the background handlers, flush the fifo -
+     * and ask again. Firmware v26.0812 never needed it, so it stays a
+     * fallback rather than reconfiguring a cartridge that already answers. */
+    edp_probe.gate = EDP_GATE_HANDSHAKE;
+    edp_probe.fifostat = edp_reg_rd(EDP_REG_FIFOSTAT);
+    edp_probe.mbx = edp_reg_rd(EDP_REG_MBX);
+
+    int res = edp_probe.hs = edp_handshake(edp_probe.resp);
+    if (res != EDP_OK)
     {
-        uint32_t now = edp_reg_rd(EDP_REG_SYSSTAT);
-        if ((now & EDP_SYSSTAT_CMSK) != EDP_SYSSTAT_CVAL) return false;
-        if ((now ^ prev) & EDP_SYSSTAT_STROBE) toggles++;
-        prev = now;
+        /* The handshake decides, whatever the stop itself reported - unless
+         * the mailbox never came back, which leaves nothing to talk to. */
+        edp_probe.stop = edp_dev_stop();
+        if (edp_probe.stop != EDP_ERR_TIMEOUT)
+        {
+            res = edp_probe.hs2 = edp_handshake(edp_probe.resp);
+        }
     }
-    if (toggles < 3) return false;
+    if (res != EDP_OK) return false;
 
-    /* Only now write anything: talk to the MCU and require it to answer. */
-    if (edp_handshake() != EDP_OK) return false;
-
+    edp_probe.gate = EDP_GATE_PASSED;
     edp_is_pro = true;
+
+    edp_probe.appf = edp_dev_get_path(edp_appf, sizeof(edp_appf), EDP_PATH_APPF);
+    if (edp_probe.appf != EDP_OK)
+    {
+        /* No launched file is not a reason to lose the card as well. A timeout
+         * latches the fault and may leave the fifo out of step; the handshake
+         * clears one and flushes the other. */
+        edp_appf[0] = '\0';
+        edp_handshake(NULL);
+    }
     return true;
 }
 
 bool ed64pro_present(void) { return edp_is_pro; }
+
+bool ed64pro_probe_relevant(void) { return (edp_edid_value >> 16) == 0xED64u; }
+
+static const char *edp_gate_name(EdpGate gate)
+{
+    switch (gate)
+    {
+    case EDP_GATE_IQUE:      return "iQue";
+    case EDP_GATE_EDID:      return "device id";
+    case EDP_GATE_SYSSTAT:   return "status register";
+    case EDP_GATE_HANDSHAKE: return "no reply";
+    case EDP_GATE_PASSED:    return "ok";
+    }
+    return "?";
+}
+
+/* A result for the report: two hex digits, or "--" when it was not tried. */
+static const char *edp_res_str(int res, char buf[3])
+{
+    if (res == EDP_NOT_TRIED) return "--";
+    snprintf(buf, 3, "%02X", (unsigned)(res & 0xFF));
+    return buf;
+}
+
+bool ed64pro_probe_line(int line, char *out, size_t cap)
+{
+    char a[3], b[3], c[3];
+
+    if (out == NULL || cap == 0) return false;
+    out[0] = '\0';
+
+    switch (line)
+    {
+    case 0:
+        snprintf(out, cap, "PRO check: %s", edp_gate_name(edp_probe.gate));
+        return true;
+    case 1:
+        snprintf(out, cap, "id %08lX ss %02lX/%02lX t%d%s",
+                 (unsigned long)edp_edid_value,
+                 (unsigned long)(edp_probe.sys_first & 0xFFu),
+                 (unsigned long)(edp_probe.sys_last & 0xFFu),
+                 edp_probe.toggles, edp_probe.signature ? "" : "!");
+        return true;
+    case 2:
+        snprintf(out, cap, "fifo %lu mbx %08lX",
+                 (unsigned long)(edp_probe.fifostat & 0xFFFFu),
+                 (unsigned long)edp_probe.mbx);
+        return true;
+    case 3:
+        snprintf(out, cap, "hs %s %02X%02X%02X%02X stop %s/%s",
+                 edp_res_str(edp_probe.hs, a),
+                 edp_probe.resp[0], edp_probe.resp[1],
+                 edp_probe.resp[2], edp_probe.resp[3],
+                 edp_res_str(edp_probe.stop, b), edp_res_str(edp_probe.hs2, c));
+        return true;
+    case 4:
+        snprintf(out, cap, "mount %s stop %s appf %s",
+                 edp_res_str(edp_probe.mount, a),
+                 edp_res_str(edp_probe.mount_stop, b),
+                 edp_res_str(edp_probe.appf, c));
+        return true;
+    }
+    return false;
+}
 
 uint32_t ed64pro_edid(void) { return edp_edid_value; }
 
@@ -693,6 +847,19 @@ bool ed64pro_attach_fs(const char *prefix)
         edp_fs_init();
         res = edp_fs_dir_load("", EDP_DIR_OPT_SORTED);
     }
+    /* A cartridge that answers but will not list the card may still have the
+     * game's background handlers running. Stop them, once, as the start-up
+     * sequence in krikzz's manual does, unless the probe already did. */
+    if (res != EDP_OK && edp_probe.stop == EDP_NOT_TRIED)
+    {
+        edp_probe.mount_stop = edp_dev_stop();
+        if (edp_probe.mount_stop != EDP_ERR_TIMEOUT)
+        {
+            edp_fs_init();
+            res = edp_fs_dir_load("", EDP_DIR_OPT_SORTED);
+        }
+    }
+    edp_probe.mount = res;
     if (res != EDP_OK)
     {
         debugf("ED64 PRO: cannot read the card (%d)\n", res);
@@ -732,15 +899,13 @@ bool ed64pro_dir_exists(const char *path)
 
 bool ed64pro_app_file(char *out, size_t cap)
 {
-    char raw[EDP_PATH_MAX];
-
     if (out == NULL || cap == 0) return false;
     out[0] = '\0';
     if (!edp_is_pro) return false;
 
-    if (edp_dev_get_path(raw, sizeof(raw), EDP_PATH_APPF) != EDP_OK) return false;
-    if (raw[0] == '\0') return false;
-    if (!edp_norm(raw, out, cap)) { out[0] = '\0'; return false; }
+    /* Read by ed64pro_detect(), before anything here could disturb it. */
+    if (edp_appf[0] == '\0') return false;
+    if (!edp_norm(edp_appf, out, cap)) { out[0] = '\0'; return false; }
 
     return out[0] != '\0';
 }
@@ -748,5 +913,6 @@ bool ed64pro_app_file(char *out, size_t cap)
 void ed64pro_clear_app_file(void)
 {
     if (!edp_is_pro) return;
+    edp_appf[0] = '\0';
     edp_dev_set_path("", EDP_PATH_APPF);
 }

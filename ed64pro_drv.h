@@ -44,6 +44,16 @@ extern "C" {
 #define EDP_SYSSTAT_CMSK    0xF0u       /* constant field mask                */
 #define EDP_SYSSTAT_CVAL    0xA0u       /* ... and its only valid value       */
 
+/* The whole EDID word. Constant since firmware v26.1012 and documented in the
+ * October developer manual; an X-series answers a different low byte (the X7
+ * answers 0xED640013). */
+#define EDP_EDID_PRO        0xED640027u
+
+/* Mailbox values. The MCU writes READY when a stop, a reset or an FPGA
+ * initialisation has finished. */
+#define EDP_MBX_NOP         0x00000000u
+#define EDP_MBX_READY       0x52445921u
+
 /* Cartridge SDRAM is 256 MB and FCI address n is PI address 0xB0000000 + n. */
 #define EDP_FCI_RAM         0x00000000u
 #define EDP_PI_ROM          0x10000000u
@@ -121,8 +131,15 @@ void     edp_pi_rd(void *dst, uint32_t pi_addr, uint32_t len);
 bool     edp_faulted(void);
 void     edp_clear_fault(void);
 
-/* Drop whatever the Everdrive menu left in the fifo, then handshake. */
-int      edp_handshake(void);
+/* Drop whatever the Everdrive menu left in the fifo, wait for the MCU to go
+ * idle, then ask it for its status. EDP_OK means it answered with the status
+ * key: the last command's result, in resp[3], is whatever the menu left
+ * behind and is not this cartridge refusing to talk. resp may be NULL. */
+int      edp_handshake(uint8_t resp[4]);
+
+/* Stop the cartridge's background handlers and flush the fifo: the second step
+ * of the start-up sequence in krikzz's developer manual (ed_init_hw()). */
+int      edp_dev_stop(void);
 
 /* -------------------------------------------------------------- filesystem
  *
